@@ -29,7 +29,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="AI Tạo Bài Tập, Xem PDF Toàn Bộ & Tủ Sách (v9)",
+    page_title="AI Tạo Bài Tập, Xem PDF & Tủ Sách Phân Loại (v10)",
     page_icon="📚",
     layout="wide",
 )
@@ -164,8 +164,22 @@ def extract_pdf_outline(pdf_bytes: bytes) -> list[tuple[str, int]]:
 
 
 # ---------------- HÀM TỦ SÁCH CỐ ĐỊNH & TẢI TỪ GOOGLE DRIVE ----------------
+LIBRARY_CATEGORIES = [
+    "Lớp 6",
+    "Lớp 7",
+    "Lớp 8",
+    "Lớp 9",
+    "Chuyên 6",
+    "Chuyên 7",
+    "Chuyên 8",
+    "Chuyên 9",
+    "Chuyên chung",
+    "Sách khác",
+]
+
+
 def load_library_books() -> list[dict]:
-    """Đọc danh sách sách giáo khoa cố định từ file books.json nằm cùng thư mục với app.py."""
+    """Đọc danh sách sách giáo khoa cố định từ file books.json (hỗ trợ cả dạng danh sách phẳng có 'category' lẫn dạng dict chia theo danh mục)."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
     books_path = os.path.join(base_dir, "books.json")
     if not os.path.exists(books_path):
@@ -173,11 +187,32 @@ def load_library_books() -> list[dict]:
     try:
         with open(books_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, list):
-            return [b for b in data if isinstance(b, dict) and b.get("name") and b.get("url")]
+
+        normalized: list[dict] = []
+        if isinstance(data, dict):
+            for cat_name, items in data.items():
+                if isinstance(items, list):
+                    for b in items:
+                        if isinstance(b, dict) and b.get("name") and b.get("url"):
+                            normalized.append({
+                                "name": str(b["name"]).strip(),
+                                "url": str(b["url"]).strip(),
+                                "category": str(b.get("category") or cat_name or "Sách khác").strip(),
+                            })
+        elif isinstance(data, list):
+            for b in data:
+                if isinstance(b, dict) and b.get("name") and b.get("url"):
+                    cat_val = str(b.get("category") or "Sách khác").strip()
+                    if not cat_val:
+                        cat_val = "Sách khác"
+                    normalized.append({
+                        "name": str(b["name"]).strip(),
+                        "url": str(b["url"]).strip(),
+                        "category": cat_val,
+                    })
+        return normalized
     except Exception:
         return []
-    return []
 
 
 def extract_gdrive_file_id(url: str) -> str | None:
@@ -1047,7 +1082,7 @@ def get_system_api_key() -> str:
 
 
 # ---------------- GIAO DIỆN CHÍNH ----------------
-st.title("📚 AI Tạo Bài Tập, Xem PDF & Tủ Sách (v9)")
+st.title("📚 AI Tạo Bài Tập, Xem PDF & Tủ Sách (v10)")
 st.caption("Tải sách giáo khoa / tài liệu (.pdf, .docx, .txt) → Chọn khoảng trang → Tạo bộ bài tập kèm hình vẽ Python hoặc Hỏi đáp trực tiếp với AI (phong cách NotebookLM).")
 
 with st.sidebar:
@@ -1097,26 +1132,49 @@ with st.sidebar:
     with src_tab_lib:
         library_books = load_library_books()
         if library_books:
-            book_names = [b["name"] for b in library_books]
-            chosen_book_name = st.selectbox(
-                "Chọn sách giáo khoa có sẵn:",
-                book_names,
-                key="library_book_select",
+            present_cats = []
+            for c in LIBRARY_CATEGORIES:
+                if any(b["category"] == c for b in library_books):
+                    present_cats.append(c)
+            extra_cats = sorted({b["category"] for b in library_books if b["category"] not in LIBRARY_CATEGORIES})
+            all_cats = present_cats + extra_cats
+            cat_options = ["Tất cả danh mục"] + all_cats
+
+            chosen_cat = st.selectbox(
+                "Chọn nhóm / lớp:",
+                cat_options,
+                key="library_cat_select",
             )
-            chosen_book = next(b for b in library_books if b["name"] == chosen_book_name)
-            if st.button("📥 Mở sách này", use_container_width=True, key="btn_load_lib_book"):
-                with st.spinner(f"Đang tải '{chosen_book_name}' từ Google Drive..."):
-                    try:
-                        raw_bytes, ext = download_source_from_url(chosen_book["url"])
-                        display_name = chosen_book_name if chosen_book_name.lower().endswith(ext) else f"{chosen_book_name}{ext}"
-                        added = add_source_to_session(display_name, ext, raw_bytes)
-                        if added:
-                            st.success(f"Đã mở sách: {chosen_book_name}")
-                            st.rerun()
-                        else:
-                            st.info("Sách này đã có trong danh sách nguồn bên dưới.")
-                    except Exception as e:
-                        st.error(f"Lỗi khi mở sách: {e}")
+
+            if chosen_cat == "Tất cả danh mục":
+                filtered_books = library_books
+            else:
+                filtered_books = [b for b in library_books if b["category"] == chosen_cat]
+
+            if filtered_books:
+                st.caption(f"Có **{len(filtered_books)}** đầu sách trong *{chosen_cat}*.")
+                book_names = [b["name"] for b in filtered_books]
+                chosen_book_name = st.selectbox(
+                    "Chọn sách giáo khoa có sẵn:",
+                    book_names,
+                    key=f"library_book_select_{chosen_cat}",
+                )
+                chosen_book = next(b for b in filtered_books if b["name"] == chosen_book_name)
+                if st.button("📥 Mở sách này", use_container_width=True, key="btn_load_lib_book"):
+                    with st.spinner(f"Đang tải '{chosen_book_name}' từ Google Drive..."):
+                        try:
+                            raw_bytes, ext = download_source_from_url(chosen_book["url"])
+                            display_name = chosen_book_name if chosen_book_name.lower().endswith(ext) else f"{chosen_book_name}{ext}"
+                            added = add_source_to_session(display_name, ext, raw_bytes)
+                            if added:
+                                st.success(f"Đã mở sách: {chosen_book_name}")
+                                st.rerun()
+                            else:
+                                st.info("Sách này đã có trong danh sách nguồn bên dưới.")
+                        except Exception as e:
+                            st.error(f"Lỗi khi mở sách: {e}")
+            else:
+                st.info(f"Chưa có sách nào trong mục **{chosen_cat}**.")
         else:
             st.info("Chưa có file `books.json` hoặc danh sách đang trống. Hãy thêm sách vào file `books.json` trên GitHub.")
 
