@@ -129,13 +129,25 @@ def download_source_from_url(url: str) -> tuple[bytes, str]:
     if file_id:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = os.path.join(tmpdir, "downloaded_file")
-            result_path = gdown.download(id=file_id, output=out_path, quiet=True, fuzzy=True)
-            if not result_path or not os.path.exists(result_path):
+            try:
+                result_path = gdown.download(id=file_id, output=out_path, quiet=True)
+                if result_path and os.path.exists(result_path):
+                    with open(result_path, "rb") as f:
+                        raw_bytes = f.read()
+            except Exception:
+                raw_bytes = None
+
+            # Dự phòng tải trực tiếp qua endpoint Google Drive nếu gdown gặp lỗi phiên bản
+            if not raw_bytes:
+                direct_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+                resp = requests.get(direct_url, timeout=60, allow_redirects=True)
+                resp.raise_for_status()
+                raw_bytes = resp.content
+
+            if not raw_bytes:
                 raise RuntimeError(
                     "Không thể tải file từ Google Drive. Hãy kiểm tra quyền chia sẻ đã bật 'Bất kỳ ai có đường liên kết' (Người xem) chưa."
                 )
-            with open(result_path, "rb") as f:
-                raw_bytes = f.read()
     else:
         resp = requests.get(url, timeout=60, allow_redirects=True)
         resp.raise_for_status()
