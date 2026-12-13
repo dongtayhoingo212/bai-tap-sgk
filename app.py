@@ -29,7 +29,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="AI Tạo Bài Tập, Xem PDF & Tủ Sách (v7)",
+    page_title="AI Tạo Bài Tập, Xem PDF Cuộn Chuột & Tủ Sách (v8)",
     page_icon="📚",
     layout="wide",
 )
@@ -96,8 +96,8 @@ def slice_pdf_pages(pdf_bytes: bytes, start_page: int, end_page: int) -> bytes:
 
 # ---------------- HÀM XEM TRƯỚC TRANG PDF, TÌM TỪ KHÓA & MỤC LỤC ----------------
 @st.cache_data(ttl=1800, show_spinner=False)
-def render_pdf_page_png(pdf_bytes: bytes, page_number: int, scale: float = 1.6) -> bytes:
-    """Render duy nhất 1 trang PDF (đánh số từ 1) thành ảnh PNG sắc nét, tối ưu RAM."""
+def render_pdf_page_image(pdf_bytes: bytes, page_number: int, scale: float = 1.4) -> bytes:
+    """Render 1 trang PDF (đánh số từ 1) thành ảnh JPEG sắc nét, dung lượng nhẹ để lăn chuột cực mượt."""
     if not HAS_PYPDFIUM2:
         raise RuntimeError("Thiếu thư viện pypdfium2. Hãy cập nhật file requirements.txt trên GitHub.")
     pdf = pdfium.PdfDocument(pdf_bytes)
@@ -109,7 +109,7 @@ def render_pdf_page_png(pdf_bytes: bytes, page_number: int, scale: float = 1.6) 
             bitmap = page.render(scale=scale)
             pil_img = bitmap.to_pil().convert("RGB")
             buf = io.BytesIO()
-            pil_img.save(buf, format="PNG")
+            pil_img.save(buf, format="JPEG", quality=86, optimize=True)
             return buf.getvalue()
         finally:
             page.close()
@@ -1047,7 +1047,7 @@ def get_system_api_key() -> str:
 
 
 # ---------------- GIAO DIỆN CHÍNH ----------------
-st.title("📚 AI Tạo Bài Tập, Xem PDF & Tủ Sách (v7)")
+st.title("📚 AI Tạo Bài Tập, Xem PDF & Tủ Sách (v8)")
 st.caption("Tải sách giáo khoa / tài liệu (.pdf, .docx, .txt) → Chọn khoảng trang → Tạo bộ bài tập kèm hình vẽ Python hoặc Hỏi đáp trực tiếp với AI (phong cách NotebookLM).")
 
 with st.sidebar:
@@ -1461,7 +1461,7 @@ with main_tab_quiz:
                     st.info(f"🏆 **Kết quả:** Bạn làm đúng **{correct_count}/{len(mcq_items)}** câu trắc nghiệm.")
 
 with main_tab_preview:
-    st.subheader("👁️ Xem trước nội dung PDF trực tiếp để xác định số trang")
+    st.subheader("👁️ Xem trước nội dung PDF trực tiếp (Lăn chuột sang trang)")
     pdf_sources = [
         (idx, s) for idx, s in enumerate(st.session_state.sources)
         if s["ext"] == ".pdf" and s.get("total_pages")
@@ -1507,7 +1507,7 @@ with main_tab_preview:
                     if len(matched) > 12:
                         st.caption(f"...và {len(matched) - 12} trang khác: {', '.join(map(str, matched[12:25]))}")
                 else:
-                    st.caption("Không tìm thấy từ khóa này (lưu ý: PDF dạng ảnh scan không có lớp chữ sẽ không tìm được bằng từ khóa, bạn hãy lật trang bằng nút bên dưới).")
+                    st.caption("Không tìm thấy từ khóa này (lưu ý: PDF dạng ảnh scan không có lớp chữ sẽ không tìm được bằng từ khóa, bạn hãy cuộn xem trực tiếp bên dưới).")
 
         with t_col2:
             outline_items = extract_pdf_outline(cur_pdf["bytes"])
@@ -1523,84 +1523,169 @@ with main_tab_preview:
                         st.session_state[page_state_key] = target_p
                         st.rerun()
             else:
-                st.caption("📑 File PDF này không có mục lục tự động (bookmarks). Bạn có thể lật trang hoặc dùng ô tìm kiếm từ khóa bên cạnh.")
+                st.caption("📑 File PDF này không có mục lục tự động (bookmarks). Bạn có thể gõ số trang hoặc lăn chuột xem trực tiếp bên dưới.")
 
         st.markdown("---")
 
-        # Điều khiển lật trang & Chế độ xem
+        # Thanh điều khiển chế độ xem, nhảy trang nhanh và trạng thái khoảng trang đã chọn
         cur_p = max(1, min(int(st.session_state[page_state_key]), total_pages))
-        nav1, nav2, nav3, nav4, nav5 = st.columns([1.2, 1.5, 1.2, 1.6, 1.6])
+        s_now = cur_pdf.get("start_page", 1)
+        e_now = cur_pdf.get("end_page", total_pages)
 
-        with nav1:
-            if st.button("⬅️ Trang trước", use_container_width=True, disabled=(cur_p <= 1), key=f"prev_p_{src_idx}"):
-                st.session_state[page_state_key] = max(1, cur_p - 1)
-                st.rerun()
-        with nav2:
+        c_nav1, c_nav2, c_nav3, c_nav4 = st.columns([2.2, 1.3, 1.3, 1.4])
+        with c_nav1:
+            view_mode = st.selectbox(
+                "Chế độ xem",
+                [
+                    "📜 Cuộn 2 trang song song (Lăn chuột)",
+                    "📜 Cuộn 1 trang (Lăn chuột)",
+                    "🖼️ Xem từng trang (Nút bấm)",
+                ],
+                index=0,
+                key=f"view_mode_v8_{src_idx}",
+            )
+        with c_nav2:
             input_p = st.number_input(
-                "Số trang PDF",
+                "Bắt đầu từ trang",
                 min_value=1,
                 max_value=total_pages,
                 value=cur_p,
                 step=1,
-                label_visibility="collapsed",
-                key=f"num_p_{src_idx}",
+                key=f"num_p_v8_{src_idx}",
             )
             if int(input_p) != cur_p:
                 st.session_state[page_state_key] = int(input_p)
                 st.rerun()
-        with nav3:
-            if st.button("Trang sau ➡️", use_container_width=True, disabled=(cur_p >= total_pages), key=f"next_p_{src_idx}"):
-                st.session_state[page_state_key] = min(total_pages, cur_p + 1)
-                st.rerun()
-        with nav4:
-            view_mode = st.selectbox(
-                "Chế độ xem",
-                ["Xem 1 trang", "Xem 2 trang song song"],
-                label_visibility="collapsed",
-                key=f"view_mode_{src_idx}",
+        with c_nav3:
+            batch_size = st.selectbox(
+                "Số trang/lượt cuộn",
+                [6, 10, 16, 20],
+                index=1,
+                key=f"batch_size_{src_idx}",
+                disabled=("Xem từng trang" in view_mode),
             )
-        with nav5:
+        with c_nav4:
             zoom_scale = st.selectbox(
                 "Độ nét",
-                [("Độ nét vừa (nhanh)", 1.4), ("Độ nét cao", 2.0)],
+                [("Vừa (cuộn nhanh)", 1.3), ("Cao (rõ chữ nhỏ)", 1.8)],
                 format_func=lambda x: x[0],
-                label_visibility="collapsed",
-                key=f"zoom_scale_{src_idx}",
+                key=f"zoom_scale_v8_{src_idx}",
             )[1]
 
-        # Nút chọn nhanh trang bắt đầu / trang kết thúc cho thanh bên trái
-        s_now = cur_pdf.get("start_page", 1)
-        e_now = cur_pdf.get("end_page", total_pages)
-        act1, act2, act3 = st.columns([1.5, 1.5, 2.2])
-        with act1:
-            if st.button(f"📍 Đặt trang {cur_p} làm 'Từ trang'", use_container_width=True, key=f"set_start_{src_idx}"):
-                st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", cur_p)
-                st.rerun()
-        with act2:
-            end_candidate = min(cur_p + 1, total_pages) if (view_mode == "Xem 2 trang song song" and cur_p < total_pages) else cur_p
-            if st.button(f"🏁 Đặt trang {end_candidate} làm 'Đến trang'", use_container_width=True, key=f"set_end_{src_idx}"):
-                st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", end_candidate)
-                st.rerun()
-        with act3:
-            st.info(f"✂️ Khoảng đang chọn: **Trang {s_now} – {e_now}** ({e_now - s_now + 1} trang)")
+        st.info(f"✂️ Khoảng đang chọn cho AI: **Trang {s_now} – {e_now}** ({e_now - s_now + 1} trang). Lăn chuột trong khung bên dưới và bấm **📍 Từ trang** / **🏁 Đến trang** ngay trên đầu trang bạn muốn.")
 
-        # Hiển thị ảnh trang PDF
-        try:
-            if view_mode == "Xem 2 trang song song" and cur_p < total_pages:
-                img_col1, img_col2 = st.columns(2)
-                with img_col1:
-                    png1 = render_pdf_page_png(cur_pdf["bytes"], cur_p, scale=zoom_scale)
-                    st.image(png1, caption=f"Trang PDF {cur_p} / {total_pages}", use_container_width=True)
-                with img_col2:
-                    png2 = render_pdf_page_png(cur_pdf["bytes"], cur_p + 1, scale=zoom_scale)
-                    st.image(png2, caption=f"Trang PDF {cur_p + 1} / {total_pages}", use_container_width=True)
-            else:
-                png1 = render_pdf_page_png(cur_pdf["bytes"], cur_p, scale=zoom_scale)
+        # CHẾ ĐỘ CUỘN LIÊN TỤC (LĂN CHUỘT)
+        if "Cuộn" in view_mode:
+            end_batch = min(total_pages, cur_p + batch_size - 1)
+            pages_in_batch = list(range(cur_p, end_batch + 1))
+
+            # Nút chuyển nhanh giữa các lô trang ở phía trên
+            top_b1, top_b2, top_b3 = st.columns([1.4, 2.2, 1.4])
+            with top_b1:
+                if st.button(f"⬆️ {batch_size} trang trước", use_container_width=True, disabled=(cur_p <= 1), key=f"top_prev_b_{src_idx}"):
+                    st.session_state[page_state_key] = max(1, cur_p - batch_size)
+                    st.rerun()
+            with top_b2:
+                st.markdown(
+                    f"<div style='text-align:center; padding-top:6px;'><b>Đang hiển thị Trang {cur_p} → {end_batch}</b> (trên tổng {total_pages} trang) — <i>lăn chuột bên dưới để đọc</i></div>",
+                    unsafe_allow_html=True,
+                )
+            with top_b3:
+                if st.button(f"⬇️ {batch_size} trang tiếp theo", use_container_width=True, disabled=(end_batch >= total_pages), key=f"top_next_b_{src_idx}"):
+                    st.session_state[page_state_key] = min(total_pages, end_batch + 1)
+                    st.rerun()
+
+            # Khung cuộn mượt bằng con lăn chuột
+            scroll_box = st.container(height=820, border=True)
+            with scroll_box:
+                try:
+                    if "2 trang" in view_mode:
+                        for idx_pair in range(0, len(pages_in_batch), 2):
+                            p1 = pages_in_batch[idx_pair]
+                            p2 = pages_in_batch[idx_pair + 1] if (idx_pair + 1) < len(pages_in_batch) else None
+                            col_l, col_r = st.columns(2)
+
+                            with col_l:
+                                h1, b1s, b1e = st.columns([1.4, 1.1, 1.1])
+                                h1.markdown(f"**Trang {p1}** / {total_pages}")
+                                if b1s.button("📍 Từ trang", key=f"sc_s_{src_idx}_{p1}", use_container_width=True):
+                                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", p1)
+                                    st.rerun()
+                                if b1e.button("🏁 Đến trang", key=f"sc_e_{src_idx}_{p1}", use_container_width=True):
+                                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", p1)
+                                    st.rerun()
+                                img1 = render_pdf_page_image(cur_pdf["bytes"], p1, scale=zoom_scale)
+                                st.image(img1, use_container_width=True)
+
+                            if p2 is not None:
+                                with col_r:
+                                    h2, b2s, b2e = st.columns([1.4, 1.1, 1.1])
+                                    h2.markdown(f"**Trang {p2}** / {total_pages}")
+                                    if b2s.button("📍 Từ trang", key=f"sc_s_{src_idx}_{p2}", use_container_width=True):
+                                        st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", p2)
+                                        st.rerun()
+                                    if b2e.button("🏁 Đến trang", key=f"sc_e_{src_idx}_{p2}", use_container_width=True):
+                                        st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", p2)
+                                        st.rerun()
+                                    img2 = render_pdf_page_image(cur_pdf["bytes"], p2, scale=zoom_scale)
+                                    st.image(img2, use_container_width=True)
+                            st.markdown("---")
+                    else:
+                        for p_num in pages_in_batch:
+                            c_left, c_mid, c_right = st.columns([0.6, 4.8, 0.6])
+                            with c_mid:
+                                h_p, b_s, b_e = st.columns([1.6, 1.2, 1.2])
+                                h_p.markdown(f"#### Trang {p_num} / {total_pages}")
+                                if b_s.button(f"📍 Đặt Từ trang {p_num}", key=f"sc1_s_{src_idx}_{p_num}", use_container_width=True):
+                                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", p_num)
+                                    st.rerun()
+                                if b_e.button(f"🏁 Đặt Đến trang {p_num}", key=f"sc1_e_{src_idx}_{p_num}", use_container_width=True):
+                                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", p_num)
+                                    st.rerun()
+                                img_p = render_pdf_page_image(cur_pdf["bytes"], p_num, scale=zoom_scale)
+                                st.image(img_p, use_container_width=True)
+                                st.markdown("---")
+                except Exception as e:
+                    st.error(f"Không thể hiển thị trang PDF: {e}")
+
+            # Nút chuyển lô trang ở phía dưới khung cuộn
+            bot_b1, bot_b2 = st.columns(2)
+            with bot_b1:
+                if st.button(f"⬆️ Quay lại {batch_size} trang trước", use_container_width=True, disabled=(cur_p <= 1), key=f"bot_prev_b_{src_idx}"):
+                    st.session_state[page_state_key] = max(1, cur_p - batch_size)
+                    st.rerun()
+            with bot_b2:
+                if st.button(f"⬇️ Xem tiếp {batch_size} trang sau (từ trang {min(total_pages, end_batch + 1)})", type="primary", use_container_width=True, disabled=(end_batch >= total_pages), key=f"bot_next_b_{src_idx}"):
+                    st.session_state[page_state_key] = min(total_pages, end_batch + 1)
+                    st.rerun()
+
+        # CHẾ ĐỘ XEM TỪNG TRANG BẰNG NÚT BẤM
+        else:
+            b_prev, b_s, b_e, b_next = st.columns([1.2, 1.5, 1.5, 1.2])
+            with b_prev:
+                if st.button("⬅️ Trang trước", use_container_width=True, disabled=(cur_p <= 1), key=f"prev_p_{src_idx}"):
+                    st.session_state[page_state_key] = max(1, cur_p - 1)
+                    st.rerun()
+            with b_s:
+                if st.button(f"📍 Đặt trang {cur_p} làm 'Từ trang'", use_container_width=True, key=f"set_start_{src_idx}"):
+                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", cur_p)
+                    st.rerun()
+            with b_e:
+                if st.button(f"🏁 Đặt trang {cur_p} làm 'Đến trang'", use_container_width=True, key=f"set_end_{src_idx}"):
+                    st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", cur_p)
+                    st.rerun()
+            with b_next:
+                if st.button("Trang sau ➡️", use_container_width=True, disabled=(cur_p >= total_pages), key=f"next_p_{src_idx}"):
+                    st.session_state[page_state_key] = min(total_pages, cur_p + 1)
+                    st.rerun()
+
+            try:
+                img1 = render_pdf_page_image(cur_pdf["bytes"], cur_p, scale=zoom_scale)
                 c_left, c_mid, c_right = st.columns([1, 4, 1])
                 with c_mid:
-                    st.image(png1, caption=f"Trang PDF {cur_p} / {total_pages}", use_container_width=True)
-        except Exception as e:
-            st.error(f"Không thể hiển thị trang PDF: {e}")
+                    st.image(img1, caption=f"Trang PDF {cur_p} / {total_pages}", use_container_width=True)
+            except Exception as e:
+                st.error(f"Không thể hiển thị trang PDF: {e}")
 
 
 with main_tab_chat:
