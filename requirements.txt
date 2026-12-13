@@ -4,3 +4,5 @@ python-docx>=1.1.2
 matplotlib>=3.9.0
 numpy>=1.26.0
 pypdf>=5.0.0
+gdown>=5.2.0
+requests>=2.32.0

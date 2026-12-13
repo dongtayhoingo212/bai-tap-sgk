@@ -2,6 +2,9 @@ import hashlib
 import io
 import json
 import os
+import re
+import requests
+import gdown
 import tempfile
 import time
 import streamlit as st
@@ -20,7 +23,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="AI Tạo Bài Tập & Hỏi Đáp Tài Liệu (v5 - NotebookLM Style)",
+    page_title="AI Tạo Bài Tập & Tủ Sách Giáo Khoa (v6 - Google Drive)",
     page_icon="📚",
     layout="wide",
 )
@@ -77,6 +80,123 @@ def slice_pdf_pages(pdf_bytes: bytes, start_page: int, end_page: int) -> bytes:
     writer.write(out_buf)
     out_buf.seek(0)
     return out_buf.getvalue()
+
+
+
+
+# ---------------- HÀM TỦ SÁCH CỐ ĐỊNH & TẢI TỪ GOOGLE DRIVE ----------------
+def load_library_books() -> list[dict]:
+    """Đọc danh sách sách giáo khoa cố định từ file books.json nằm cùng thư mục với app.py."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    books_path = os.path.join(base_dir, "books.json")
+    if not os.path.exists(books_path):
+        return []
+    try:
+        with open(books_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [b for b in data if isinstance(b, dict) and b.get("name") and b.get("url")]
+    except Exception:
+        return []
+    return []
+
+
+def extract_gdrive_file_id(url: str) -> str | None:
+    """Trích xuất File ID từ nhiều dạng link chia sẻ Google Drive."""
+    url = (url or "").strip()
+    patterns = [
+        r"/file/d/([a-zA-Z0-9_-]{15,})",
+        r"[?&]id=([a-zA-Z0-9_-]{15,})",
+        r"/d/([a-zA-Z0-9_-]{15,})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def download_source_from_url(url: str) -> tuple[bytes, str]:
+    """Tải file PDF/DOCX/TXT từ Google Drive (dùng gdown vượt cảnh báo file lớn) hoặc link trực tiếp."""
+    url = (url or "").strip()
+    if not url or "THAY_ID_FILE" in url:
+        raise ValueError("Đây mới là link mẫu. Hãy mở file books.json trên GitHub để thay bằng link Google Drive thật của bạn.")
+
+    file_id = extract_gdrive_file_id(url)
+    raw_bytes = None
+
+    if file_id:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "downloaded_file")
+            result_path = gdown.download(id=file_id, output=out_path, quiet=True, fuzzy=True)
+            if not result_path or not os.path.exists(result_path):
+                raise RuntimeError(
+                    "Không thể tải file từ Google Drive. Hãy kiểm tra quyền chia sẻ đã bật 'Bất kỳ ai có đường liên kết' (Người xem) chưa."
+                )
+            with open(result_path, "rb") as f:
+                raw_bytes = f.read()
+    else:
+        resp = requests.get(url, timeout=60, allow_redirects=True)
+        resp.raise_for_status()
+        raw_bytes = resp.content
+
+    if not raw_bytes or len(raw_bytes) < 20:
+        raise RuntimeError("File tải về bị rỗng.")
+
+    # Kiểm tra tránh trường hợp Google Drive trả về trang HTML yêu cầu đăng nhập
+    head_sample = raw_bytes[:512].lstrip().lower()
+    if head_sample.startswith(b"<!doctype html") or head_sample.startswith(b"<html"):
+        raise RuntimeError(
+            "Link trả về trang web thay vì file tài liệu. Hãy đảm bảo file Google Drive đang bật chế độ 'Bất kỳ ai có đường liên kết' (Người xem)."
+        )
+
+    # Tự nhận diện định dạng từ chữ ký nhị phân
+    if raw_bytes.startswith(b"%PDF"):
+        ext = ".pdf"
+    elif raw_bytes.startswith(b"PK\x03\x04"):
+        ext = ".docx"
+    else:
+        ext = ".txt"
+
+    return raw_bytes, ext
+
+
+def add_source_to_session(name: str, ext: str, raw_bytes: bytes) -> bool:
+    """Thêm một tài liệu vào kho nguồn của phiên hiện tại (tránh trùng tên). Trả về True nếu thêm mới."""
+    existing_names = {s["name"] for s in st.session_state.sources}
+    if name in existing_names:
+        return False
+
+    text_val = None
+    total_pages = None
+    default_end = None
+    if ext == ".docx":
+        text_val = extract_docx_text(raw_bytes)
+    elif ext == ".txt":
+        text_val = raw_bytes.decode("utf-8", errors="ignore")
+    elif ext == ".pdf":
+        try:
+            total_pages = get_pdf_page_count(raw_bytes)
+            default_end = min(total_pages, 15)
+        except Exception:
+            total_pages = 1
+            default_end = 1
+
+    st.session_state.sources.append(
+        {
+            "name": name,
+            "ext": ext,
+            "bytes": raw_bytes,
+            "text": text_val,
+            "size_mb": round(len(raw_bytes) / (1024 * 1024), 2),
+            "total_pages": total_pages,
+            "start_page": 1,
+            "end_page": default_end,
+            "selected": True,
+        }
+    )
+    return True
 
 
 # ---------------- HÀM VẼ HÌNH BẰNG PYTHON (MATPLOTLIB) ----------------
@@ -275,7 +395,7 @@ def fetch_available_gemini_models(api_key: str) -> list[str]:
             supported_str = " ".join(str(x).lower() for x in supported)
             # Chỉ lấy các mô hình gemini hỗ trợ tạo nội dung văn bản/đa phương thức
             if "gemini" in name.lower() and not any(
-                skip in name.lower() for skip in ("embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics", "computer-use")
+                skip in name.lower() for skip in ("embedding", "imagen", "image", "veo", "aqa", "tts", "audio", "robotics", "computer-use", "live")
             ):
                 if not supported or "generatecontent" in supported_str:
                     models.append(name)
@@ -836,7 +956,7 @@ def get_system_api_key() -> str:
 
 
 # ---------------- GIAO DIỆN CHÍNH ----------------
-st.title("📚 AI Tạo Bài Tập & Hỏi Đáp Tài Liệu (v5)")
+st.title("📚 AI Tạo Bài Tập & Tủ Sách Giáo Khoa (v6)")
 st.caption("Tải sách giáo khoa / tài liệu (.pdf, .docx, .txt) → Chọn khoảng trang → Tạo bộ bài tập kèm hình vẽ Python hoặc Hỏi đáp trực tiếp với AI (phong cách NotebookLM).")
 
 with st.sidebar:
@@ -881,46 +1001,75 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("📁 Kho Tài Liệu Nguồn")
-    uploaded_files = st.file_uploader(
-        "Thêm sách giáo khoa / tài liệu",
-        type=["pdf", "docx", "txt"],
-        accept_multiple_files=True,
-    )
+    src_tab_lib, src_tab_link, src_tab_up = st.tabs(["📚 Tủ sách", "🔗 Link Drive", "📤 Tải file"])
 
-    if uploaded_files:
-        existing_names = {s["name"] for s in st.session_state.sources}
-        for uf in uploaded_files:
-            if uf.name not in existing_names:
+    with src_tab_lib:
+        library_books = load_library_books()
+        if library_books:
+            book_names = [b["name"] for b in library_books]
+            chosen_book_name = st.selectbox(
+                "Chọn sách giáo khoa có sẵn:",
+                book_names,
+                key="library_book_select",
+            )
+            chosen_book = next(b for b in library_books if b["name"] == chosen_book_name)
+            if st.button("📥 Mở sách này", use_container_width=True, key="btn_load_lib_book"):
+                with st.spinner(f"Đang tải '{chosen_book_name}' từ Google Drive..."):
+                    try:
+                        raw_bytes, ext = download_source_from_url(chosen_book["url"])
+                        display_name = chosen_book_name if chosen_book_name.lower().endswith(ext) else f"{chosen_book_name}{ext}"
+                        added = add_source_to_session(display_name, ext, raw_bytes)
+                        if added:
+                            st.success(f"Đã mở sách: {chosen_book_name}")
+                            st.rerun()
+                        else:
+                            st.info("Sách này đã có trong danh sách nguồn bên dưới.")
+                    except Exception as e:
+                        st.error(f"Lỗi khi mở sách: {e}")
+        else:
+            st.info("Chưa có file `books.json` hoặc danh sách đang trống. Hãy thêm sách vào file `books.json` trên GitHub.")
+
+    with src_tab_link:
+        gdrive_url = st.text_input(
+            "Dán link chia sẻ Google Drive (công khai):",
+            placeholder="https://drive.google.com/file/d/.../view",
+            key="input_gdrive_url",
+        )
+        custom_doc_name = st.text_input(
+            "Đặt tên gợi nhớ (tùy chọn):",
+            placeholder="Ví dụ: Chuyên đề Hình học 9",
+            key="input_gdrive_name",
+        )
+        if st.button("📥 Tải từ link", use_container_width=True, key="btn_load_gdrive_link"):
+            if not gdrive_url.strip():
+                st.warning("Vui lòng dán đường link Google Drive trước.")
+            else:
+                with st.spinner("Đang tải tài liệu từ link..."):
+                    try:
+                        raw_bytes, ext = download_source_from_url(gdrive_url.strip())
+                        fid = extract_gdrive_file_id(gdrive_url.strip()) or "tai_lieu"
+                        base_label = custom_doc_name.strip() if custom_doc_name.strip() else f"GoogleDrive_{fid[:8]}"
+                        display_name = base_label if base_label.lower().endswith(ext) else f"{base_label}{ext}"
+                        added = add_source_to_session(display_name, ext, raw_bytes)
+                        if added:
+                            st.success(f"Đã tải xong: {display_name}")
+                            st.rerun()
+                        else:
+                            st.info("Tài liệu này đã có trong danh sách nguồn bên dưới.")
+                    except Exception as e:
+                        st.error(f"Lỗi tải link: {e}")
+
+    with src_tab_up:
+        uploaded_files = st.file_uploader(
+            "Tải sách / tài liệu từ máy tính",
+            type=["pdf", "docx", "txt"],
+            accept_multiple_files=True,
+        )
+        if uploaded_files:
+            for uf in uploaded_files:
                 raw_bytes = uf.read()
                 ext = os.path.splitext(uf.name)[1].lower()
-                text_val = None
-                total_pages = None
-                default_end = None
-                if ext == ".docx":
-                    text_val = extract_docx_text(raw_bytes)
-                elif ext == ".txt":
-                    text_val = raw_bytes.decode("utf-8", errors="ignore")
-                elif ext == ".pdf":
-                    try:
-                        total_pages = get_pdf_page_count(raw_bytes)
-                        default_end = min(total_pages, 15)
-                    except Exception:
-                        total_pages = 1
-                        default_end = 1
-
-                st.session_state.sources.append(
-                    {
-                        "name": uf.name,
-                        "ext": ext,
-                        "bytes": raw_bytes,
-                        "text": text_val,
-                        "size_mb": round(len(raw_bytes) / (1024 * 1024), 2),
-                        "total_pages": total_pages,
-                        "start_page": 1,
-                        "end_page": default_end,
-                        "selected": True,
-                    }
-                )
+                add_source_to_session(uf.name, ext, raw_bytes)
 
     if st.session_state.sources:
         st.markdown("**Chọn nguồn & khoảng trang PDF:**")
