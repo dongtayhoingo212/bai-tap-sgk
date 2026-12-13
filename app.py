@@ -14,6 +14,12 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import numpy as np
 from pypdf import PdfReader, PdfWriter
+try:
+    import pypdfium2 as pdfium
+    HAS_PYPDFIUM2 = True
+except ImportError:
+    pdfium = None
+    HAS_PYPDFIUM2 = False
 from docx import Document
 from docx.shared import Inches, Pt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -23,7 +29,7 @@ from google import genai
 from google.genai import types
 
 st.set_page_config(
-    page_title="AI Tạo Bài Tập & Tủ Sách Giáo Khoa (v6 - Google Drive)",
+    page_title="AI Tạo Bài Tập, Xem PDF & Tủ Sách (v7)",
     page_icon="📚",
     layout="wide",
 )
@@ -43,6 +49,8 @@ if "gemini_file_cache" not in st.session_state:
     st.session_state.gemini_file_cache = {}
 if "pending_chat_prompt" not in st.session_state:
     st.session_state.pending_chat_prompt = None
+if "pending_page_update" not in st.session_state:
+    st.session_state.pending_page_update = None
 
 
 # ---------------- HÀM XỬ LÝ TÀI LIỆU & CẮT TRANG PDF ----------------
@@ -82,6 +90,77 @@ def slice_pdf_pages(pdf_bytes: bytes, start_page: int, end_page: int) -> bytes:
     return out_buf.getvalue()
 
 
+
+
+
+
+# ---------------- HÀM XEM TRƯỚC TRANG PDF, TÌM TỪ KHÓA & MỤC LỤC ----------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def render_pdf_page_png(pdf_bytes: bytes, page_number: int, scale: float = 1.6) -> bytes:
+    """Render duy nhất 1 trang PDF (đánh số từ 1) thành ảnh PNG sắc nét, tối ưu RAM."""
+    if not HAS_PYPDFIUM2:
+        raise RuntimeError("Thiếu thư viện pypdfium2. Hãy cập nhật file requirements.txt trên GitHub.")
+    pdf = pdfium.PdfDocument(pdf_bytes)
+    try:
+        total = len(pdf)
+        idx = max(0, min(page_number - 1, total - 1))
+        page = pdf[idx]
+        try:
+            bitmap = page.render(scale=scale)
+            pil_img = bitmap.to_pil().convert("RGB")
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            return buf.getvalue()
+        finally:
+            page.close()
+    finally:
+        pdf.close()
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def search_keyword_in_pdf(pdf_bytes: bytes, keyword: str) -> list[int]:
+    """Tìm tất cả số trang (bắt đầu từ 1) có chứa từ khóa trong file PDF."""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return []
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    matched_pages = []
+    for i, page in enumerate(reader.pages, start=1):
+        try:
+            txt = (page.extract_text() or "").lower()
+            if kw in txt:
+                matched_pages.append(i)
+        except Exception:
+            continue
+    return matched_pages
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def extract_pdf_outline(pdf_bytes: bytes) -> list[tuple[str, int]]:
+    """Trích xuất mục lục (bookmarks) có sẵn trong file PDF nếu có."""
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    results: list[tuple[str, int]] = []
+
+    def walk(items, depth=0):
+        for item in items:
+            if isinstance(item, list):
+                walk(item, depth + 1)
+            else:
+                try:
+                    title = getattr(item, "title", None) or str(item.get("/Title", "")).strip()
+                    page_num = reader.get_destination_page_number(item) + 1
+                    if title:
+                        prefix = "— " * min(depth, 3)
+                        results.append((f"{prefix}{title} (trang {page_num})", page_num))
+                except Exception:
+                    continue
+
+    try:
+        if reader.outline:
+            walk(reader.outline)
+    except Exception:
+        return []
+    return results
 
 
 # ---------------- HÀM TỦ SÁCH CỐ ĐỊNH & TẢI TỪ GOOGLE DRIVE ----------------
@@ -968,7 +1047,7 @@ def get_system_api_key() -> str:
 
 
 # ---------------- GIAO DIỆN CHÍNH ----------------
-st.title("📚 AI Tạo Bài Tập & Tủ Sách Giáo Khoa (v6)")
+st.title("📚 AI Tạo Bài Tập, Xem PDF & Tủ Sách (v7)")
 st.caption("Tải sách giáo khoa / tài liệu (.pdf, .docx, .txt) → Chọn khoảng trang → Tạo bộ bài tập kèm hình vẽ Python hoặc Hỏi đáp trực tiếp với AI (phong cách NotebookLM).")
 
 with st.sidebar:
@@ -1083,6 +1162,29 @@ with st.sidebar:
                 ext = os.path.splitext(uf.name)[1].lower()
                 add_source_to_session(uf.name, ext, raw_bytes)
 
+    if st.session_state.pending_page_update is not None:
+        upd_idx, upd_name, upd_field, upd_val = st.session_state.pending_page_update
+        st.session_state.pending_page_update = None
+        if 0 <= upd_idx < len(st.session_state.sources):
+            target_src = st.session_state.sources[upd_idx]
+            if target_src["name"] == upd_name and target_src.get("total_pages"):
+                total_p_u = target_src["total_pages"]
+                upd_val = max(1, min(int(upd_val), total_p_u))
+                s_key = f"start_p_{upd_idx}_{upd_name}"
+                e_key = f"end_p_{upd_idx}_{upd_name}"
+                cur_s = int(target_src.get("start_page", 1))
+                cur_e = int(target_src.get("end_page", total_p_u))
+                if upd_field == "start":
+                    new_s = upd_val
+                    new_e = max(new_s, cur_e)
+                else:
+                    new_e = upd_val
+                    new_s = min(cur_s, new_e)
+                target_src["start_page"] = new_s
+                target_src["end_page"] = new_e
+                st.session_state[s_key] = new_s
+                st.session_state[e_key] = new_e
+
     if st.session_state.sources:
         st.markdown("**Chọn nguồn & khoảng trang PDF:**")
         for idx, src in enumerate(st.session_state.sources):
@@ -1141,8 +1243,9 @@ with st.sidebar:
         "Mở file `.docx` → nhấn `Ctrl + A` → nhấn `Alt + \\` (Toggle TeX) để chuyển toàn bộ mã `$ ... $` thành công thức MathType."
     )
 
-main_tab_quiz, main_tab_chat = st.tabs([
+main_tab_quiz, main_tab_preview, main_tab_chat = st.tabs([
     "📝 Tạo Bộ Bài Tập & Xuất Word",
+    "👁️ Xem trước PDF & Chọn trang",
     "💬 Hỏi Đáp Tài Liệu (Chat AI)",
 ])
 
@@ -1356,6 +1459,149 @@ with main_tab_quiz:
                         else:
                             st.error(f"Câu {i}: Chưa đúng (Bạn chọn: {chosen_letter or 'Chưa chọn'} | Đáp án đúng: {ans_letter})")
                     st.info(f"🏆 **Kết quả:** Bạn làm đúng **{correct_count}/{len(mcq_items)}** câu trắc nghiệm.")
+
+with main_tab_preview:
+    st.subheader("👁️ Xem trước nội dung PDF trực tiếp để xác định số trang")
+    pdf_sources = [
+        (idx, s) for idx, s in enumerate(st.session_state.sources)
+        if s["ext"] == ".pdf" and s.get("total_pages")
+    ]
+
+    if not HAS_PYPDFIUM2:
+        st.error("Chưa cài thư viện `pypdfium2`. Hãy cập nhật file `requirements.txt` mới nhất (hoặc chạy `pip install pypdfium2 pillow`).")
+    elif not pdf_sources:
+        st.info("Chưa có file PDF nào trong Kho Tài Liệu Nguồn. Hãy chọn sách từ **Tủ sách**, dán **Link Drive** hoặc **Tải file** ở thanh bên trái.")
+    else:
+        pdf_labels = [f"{s['name']} ({s['total_pages']} trang)" for _, s in pdf_sources]
+        sel_idx_in_list = st.selectbox(
+            "Chọn file PDF muốn xem trước:",
+            options=list(range(len(pdf_sources))),
+            format_func=lambda i: pdf_labels[i],
+            key="preview_pdf_selector",
+        )
+        src_idx, cur_pdf = pdf_sources[sel_idx_in_list]
+        total_pages = cur_pdf["total_pages"]
+        page_state_key = f"preview_page_num_{src_idx}_{cur_pdf['name']}"
+
+        if page_state_key not in st.session_state:
+            st.session_state[page_state_key] = min(cur_pdf.get("start_page", 1), total_pages)
+
+        # Thanh tìm kiếm từ khóa & nhảy nhanh theo Mục lục
+        t_col1, t_col2 = st.columns([3, 2])
+        with t_col1:
+            search_kw = st.text_input(
+                "🔍 Tìm nhanh từ khóa trong sách (ví dụ: Bài 5, phân số, hình bình hành...):",
+                placeholder="Nhập tên bài hoặc từ khóa rồi nhấn Enter...",
+                key=f"search_kw_{src_idx}",
+            )
+            if search_kw.strip():
+                matched = search_keyword_in_pdf(cur_pdf["bytes"], search_kw.strip())
+                if matched:
+                    st.caption(f"Tìm thấy ở **{len(matched)}** trang (bấm vào số trang để nhảy tới ngay):")
+                    shown_matches = matched[:12]
+                    btn_cols = st.columns(min(6, len(shown_matches)))
+                    for m_i, p_hit in enumerate(shown_matches):
+                        if btn_cols[m_i % len(btn_cols)].button(f"Trang {p_hit}", key=f"jump_hit_{src_idx}_{p_hit}", use_container_width=True):
+                            st.session_state[page_state_key] = p_hit
+                            st.rerun()
+                    if len(matched) > 12:
+                        st.caption(f"...và {len(matched) - 12} trang khác: {', '.join(map(str, matched[12:25]))}")
+                else:
+                    st.caption("Không tìm thấy từ khóa này (lưu ý: PDF dạng ảnh scan không có lớp chữ sẽ không tìm được bằng từ khóa, bạn hãy lật trang bằng nút bên dưới).")
+
+        with t_col2:
+            outline_items = extract_pdf_outline(cur_pdf["bytes"])
+            if outline_items:
+                chosen_toc = st.selectbox(
+                    "📑 Nhảy nhanh theo Mục lục PDF:",
+                    options=["-- Chọn mục lục --"] + [label for label, _ in outline_items],
+                    key=f"toc_sel_{src_idx}",
+                )
+                if chosen_toc != "-- Chọn mục lục --":
+                    target_p = next(p for lbl, p in outline_items if lbl == chosen_toc)
+                    if st.button(f"➡️ Mở trang {target_p}", key=f"btn_toc_go_{src_idx}", use_container_width=True):
+                        st.session_state[page_state_key] = target_p
+                        st.rerun()
+            else:
+                st.caption("📑 File PDF này không có mục lục tự động (bookmarks). Bạn có thể lật trang hoặc dùng ô tìm kiếm từ khóa bên cạnh.")
+
+        st.markdown("---")
+
+        # Điều khiển lật trang & Chế độ xem
+        cur_p = max(1, min(int(st.session_state[page_state_key]), total_pages))
+        nav1, nav2, nav3, nav4, nav5 = st.columns([1.2, 1.5, 1.2, 1.6, 1.6])
+
+        with nav1:
+            if st.button("⬅️ Trang trước", use_container_width=True, disabled=(cur_p <= 1), key=f"prev_p_{src_idx}"):
+                st.session_state[page_state_key] = max(1, cur_p - 1)
+                st.rerun()
+        with nav2:
+            input_p = st.number_input(
+                "Số trang PDF",
+                min_value=1,
+                max_value=total_pages,
+                value=cur_p,
+                step=1,
+                label_visibility="collapsed",
+                key=f"num_p_{src_idx}",
+            )
+            if int(input_p) != cur_p:
+                st.session_state[page_state_key] = int(input_p)
+                st.rerun()
+        with nav3:
+            if st.button("Trang sau ➡️", use_container_width=True, disabled=(cur_p >= total_pages), key=f"next_p_{src_idx}"):
+                st.session_state[page_state_key] = min(total_pages, cur_p + 1)
+                st.rerun()
+        with nav4:
+            view_mode = st.selectbox(
+                "Chế độ xem",
+                ["Xem 1 trang", "Xem 2 trang song song"],
+                label_visibility="collapsed",
+                key=f"view_mode_{src_idx}",
+            )
+        with nav5:
+            zoom_scale = st.selectbox(
+                "Độ nét",
+                [("Độ nét vừa (nhanh)", 1.4), ("Độ nét cao", 2.0)],
+                format_func=lambda x: x[0],
+                label_visibility="collapsed",
+                key=f"zoom_scale_{src_idx}",
+            )[1]
+
+        # Nút chọn nhanh trang bắt đầu / trang kết thúc cho thanh bên trái
+        s_now = cur_pdf.get("start_page", 1)
+        e_now = cur_pdf.get("end_page", total_pages)
+        act1, act2, act3 = st.columns([1.5, 1.5, 2.2])
+        with act1:
+            if st.button(f"📍 Đặt trang {cur_p} làm 'Từ trang'", use_container_width=True, key=f"set_start_{src_idx}"):
+                st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "start", cur_p)
+                st.rerun()
+        with act2:
+            end_candidate = min(cur_p + 1, total_pages) if (view_mode == "Xem 2 trang song song" and cur_p < total_pages) else cur_p
+            if st.button(f"🏁 Đặt trang {end_candidate} làm 'Đến trang'", use_container_width=True, key=f"set_end_{src_idx}"):
+                st.session_state.pending_page_update = (src_idx, cur_pdf["name"], "end", end_candidate)
+                st.rerun()
+        with act3:
+            st.info(f"✂️ Khoảng đang chọn: **Trang {s_now} – {e_now}** ({e_now - s_now + 1} trang)")
+
+        # Hiển thị ảnh trang PDF
+        try:
+            if view_mode == "Xem 2 trang song song" and cur_p < total_pages:
+                img_col1, img_col2 = st.columns(2)
+                with img_col1:
+                    png1 = render_pdf_page_png(cur_pdf["bytes"], cur_p, scale=zoom_scale)
+                    st.image(png1, caption=f"Trang PDF {cur_p} / {total_pages}", use_container_width=True)
+                with img_col2:
+                    png2 = render_pdf_page_png(cur_pdf["bytes"], cur_p + 1, scale=zoom_scale)
+                    st.image(png2, caption=f"Trang PDF {cur_p + 1} / {total_pages}", use_container_width=True)
+            else:
+                png1 = render_pdf_page_png(cur_pdf["bytes"], cur_p, scale=zoom_scale)
+                c_left, c_mid, c_right = st.columns([1, 4, 1])
+                with c_mid:
+                    st.image(png1, caption=f"Trang PDF {cur_p} / {total_pages}", use_container_width=True)
+        except Exception as e:
+            st.error(f"Không thể hiển thị trang PDF: {e}")
+
 
 with main_tab_chat:
     st.subheader("💬 Hỏi đáp trực tiếp với tài liệu đã tải lên")
